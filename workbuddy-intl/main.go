@@ -483,21 +483,54 @@ func parseStored(raw []byte) (*storedAuth, error) {
 // HTTP plumbing
 // -----------------------------------------------------------------------------
 
+// sharedHTTPClient is the client every chat request goes through.
+//
+// TIME LIMITS ARE LAYERED, and that is the whole point of this function's shape:
+//
+//   - `http.Client.Timeout` is deliberately ABSENT. It covers the ENTIRE request
+//     lifetime — connect, headers, and every byte of the response body — so with
+//     a 120s value a long streaming answer is guillotined mid-stream and logged
+//     as a clean `200 | 2m0s`. That is exactly what happened on 2026-11-03
+//     between 17:44 and 18:22: nine requests, each cut at precisely 120s, then
+//     the work in flight was lost.
+//   - `Transport.ResponseHeaderTimeout` bounds the wait for the FIRST byte only.
+//     That is the failure this client actually needs to catch: an upstream that
+//     accepted the connection and then went silent. Once the first byte is in,
+//     the stream is making progress and a wall clock has no business ending it.
+//   - `Transport.IdleConnTimeout` keeps a dead keep-alive socket from being
+//     reused, which is a different failure than a slow answer.
+//
+// Cancellation is the caller's job, not a timeout's: a client that walks away
+// closes the host stream, and the pump stops on its next emit. Nothing here
+// should cut a live answer short.
 func sharedHTTPClient() *http.Client {
 	httpClientOnce.Do(func() {
 		jar, _ := cookiejar.New(nil)
 		sharedClient = &http.Client{
-			Timeout: 120 * time.Second,
 			Transport: &http.Transport{
-				MaxIdleConns:        20,
-				IdleConnTimeout:     90 * time.Second,
-				MaxIdleConnsPerHost: 5,
+				MaxIdleConns:          20,
+				IdleConnTimeout:       90 * time.Second,
+				MaxIdleConnsPerHost:   5,
+				ResponseHeaderTimeout: firstByteTimeout,
+				// A streaming answer is one long response, so the connection is
+				// never idle while it runs. Keep the upstream's own progress as
+				// the only liveness signal.
+				ExpectContinueTimeout: time.Second,
 			},
 			Jar: jar,
 		}
 	})
 	return sharedClient
 }
+
+// firstByteTimeout bounds the wait between sending a chat request and receiving
+// its response headers.
+//
+// Sized from measurement, not taste: a healthy upstream answered the reference
+// 58 KB DeepSeek-Harness body in 1.0–2.0s, and the slowest healthy first byte
+// observed was 18.6s. Three minutes is far above that and still catches the case
+// this limit exists for — an accepted connection that never speaks.
+const firstByteTimeout = 180 * time.Second
 
 // newLoginClient builds an isolated client with its own cookie jar so that the
 // browser login for one state can never leak into another.
