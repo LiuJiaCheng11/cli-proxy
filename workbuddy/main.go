@@ -60,6 +60,7 @@ import "C"
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -261,9 +262,61 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		return handleExecExecute(request)
 	case pluginabi.MethodExecutorExecuteStream:
 		return handleExecStream(request)
+	case pluginabi.MethodManagementRegister:
+		return handleManagementRegister()
+	case pluginabi.MethodManagementHandle:
+		return handleManagementHandle(request)
 	default:
 		return errorEnvelope("unknown_method", "unknown method: "+method), nil
 	}
+}
+
+// -----------------------------------------------------------------------------
+// Management panel (查额度 / 签到) — see panel.go
+// -----------------------------------------------------------------------------
+
+// handleManagementRegister answers management.register with the panel routes.
+func handleManagementRegister() ([]byte, error) {
+	resp, err := pluginManagement{}.RegisterManagement(context.Background(), pluginapi.ManagementRegistrationRequest{})
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(resp)
+}
+
+// handleManagementHandle dispatches one panel request.
+//
+// The host already resolved the concrete route and only forwards the request,
+// so the dispatch is by PATH: the same handler must answer whether the host
+// reached it through the Management API namespace or the resource namespace.
+func handleManagementHandle(raw []byte) ([]byte, error) {
+	var req pluginapi.ManagementRequest
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+	}
+	path := strings.ToLower(strings.TrimRight(strings.TrimSpace(req.Path), "/"))
+
+	var (
+		resp pluginapi.ManagementResponse
+		err  error
+	)
+	ctx := context.Background()
+	switch {
+	case strings.HasSuffix(path, checkinPath):
+		resp, err = handleCheckin(ctx, req)
+	case strings.HasSuffix(path, jsonPath), strings.HasSuffix(path, "/credits/data"):
+		resp, err = handleCreditsJSON(ctx, req)
+	case strings.HasSuffix(path, menuPath):
+		resp, err = handleCreditsPage(ctx, req)
+	default:
+		resp, err = jsonError(fmt.Errorf("未知的面板路径: %s", req.Path)), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return okEnvelope(resp)
 }
 
 // -----------------------------------------------------------------------------
@@ -295,6 +348,7 @@ type registrationCapability struct {
 	ModelProvider         bool                         `json:"model_provider"`
 	AuthProvider          bool                         `json:"auth_provider"`
 	Executor              bool                         `json:"executor"`
+	ManagementAPI         bool                         `json:"management_api"`
 	ExecutorModelScope    pluginapi.ExecutorModelScope `json:"executor_model_scope"`
 	ExecutorInputFormats  []string                     `json:"executor_input_formats,omitempty"`
 	ExecutorOutputFormats []string                     `json:"executor_output_formats,omitempty"`
@@ -318,6 +372,7 @@ func wbRegistration() registration {
 			ModelProvider:         true,
 			AuthProvider:          true,
 			Executor:              true,
+			ManagementAPI:         true,
 			ExecutorModelScope:    pluginapi.ExecutorModelScopeBoth,
 			ExecutorInputFormats:  []string{"chat-completions"},
 			ExecutorOutputFormats: []string{"chat-completions"},
@@ -635,6 +690,9 @@ func handleParseAuth(raw []byte) ([]byte, error) {
 		// Not a workbuddy credential; let the host try other providers.
 		return okEnvelope(pluginapi.AuthParseResponse{Handled: false})
 	}
+	// Keep it for the management panel: if the host's credential RPCs are not
+	// available, this is still enough to answer 查额度. See panel.go.
+	rememberAuth(firstNonEmpty(req.FileName, sa.Account.UID), firstNonEmpty(sa.Account.Nickname, shortID(sa.Account.UID)), sa)
 	return okEnvelope(pluginapi.AuthParseResponse{
 		Handled: true,
 		Auth:    toAuthData(sa),

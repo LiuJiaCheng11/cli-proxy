@@ -21,7 +21,7 @@
 **前置**:运行中的 CLIProxyAPI v7.2.x(带 CGO / 插件支持)、CodeBuddy 账号、Go 1.26+ 与 gcc;编译架构需与 CPA 实例一致(amd64 / arm64)。
 
 ```bash
-git clone https://github.com/lovingfish/workbuddy-cliproxy.git
+git clone https://github.com/LiuJiaCheng11/cli-proxy.git
 # 在本仓库根目录执行
 CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
   go build -buildmode=c-shared -o workbuddy.so ./workbuddy
@@ -38,6 +38,47 @@ plugins:
 ```
 
 重启 CPA,日志出现 `plugin loaded ... plugin_id=workbuddy` 即成功,`GET /v1/models` 也能看到上面的模型。然后到 CPA 面板添加 workbuddy 凭据,扫码登录 CodeBuddy。
+
+## 查额度与签到
+
+插件实现了 CPA 的 `ManagementAPI` 能力,所以在管理面板的插件列表里会多出一个 **「查额度（国内版）」** 菜单入口,点开就是一个自包含页面:当前可用积分、套餐/奖励拆分、7 天内即将作废的积分、以及每个积分包的明细。
+
+入口地址(都是 GET,浏览器直接打开即可):
+
+| 地址 | 说明 |
+|------|------|
+| `/v0/resource/plugins/workbuddy/credits` | HTML 页面,面板菜单指向这里 |
+| `/v0/resource/plugins/workbuddy/credits.json` | 同样的数据,JSON |
+| `POST /v0/management/workbuddy/checkin` | 签到(需要管理 key) |
+
+> **路径为什么都带 `plugins/workbuddy`**:CPA 的 `/v0/resource/` 是**按插件隔离**的,而 `/v0/management/` **不是**——`ManagementRoute` 的 `Path` 就是 `/v0/management/` 下的精确路径,没有插件前缀。两个插件都注册 `/credits.json` 时,宿主只保留优先级高的那个,另一个打一条 `conflicts with a higher-priority plugin and was skipped` 就被静默丢弃。所以页面全部走 resource 命名空间;签到会真的消耗一次上游动作,必须留在需要管理 key 的 management 命名空间,路径里手工带上插件名以避免撞车。
+
+页面上的 **「立即签到」** 按钮就是对 `daily-checkin` 的一次调用(页面内用 `?checkin=1`,不需要管理 key)。脚本调用:
+
+```bash
+# 查额度(无需管理 key)
+curl -s http://localhost:8317/v0/resource/plugins/workbuddy/credits.json | jq
+
+# 签到
+curl -s -X POST http://localhost:8317/v0/management/workbuddy/checkin \
+  -H "Authorization: Bearer <management-key>"
+```
+
+**口径:可用积分取每个积分包「本周期的剩余量」(`CycleCapacityRemain`),而不是包总量。** 套餐类积分包(`CapacityType=4`,如「CodeBuddy个人体验版」)的总量恒等于周期满额,拿它加总会把已经花掉的部分算成余额——这是最容易写错、也最容易看不出来的一个坑。
+
+**套餐积分按周期刷新、不作废**,只有奖励/签到类积分到期才真正清零,所以「7 天内到期」只统计后者。套餐的下次刷新时间单独显示。
+
+页面每个账号下面有一行 **「积分来源」**,按上游的发放原因汇总,例如
+`签到 2790.06 · 套餐周期 500 · 折扣返还 122`——余额不是一笔糊涂账,哪来的、各占多少一眼可见。
+
+签到接口的成功与"今天已签过"是用 **HTTP 状态码**区分的:
+
+- 当天第一次:`200 {"code":0,"data":{"credit":100,"streak_days":48}}`
+- 之后再调:`400 {"code":10001,"msg":"今天已签到,请明天再来"}`
+
+插件把 `10001` 当作**正常结果**处理(显示"今天已经签过了"),而不是报错——只看状态码的实现会每天误报一次签到失败。
+
+凭据由插件自己向宿主要(`host.auth.list` / `host.auth.get`),不用手工填 token;token 过期会走插件已有的刷新逻辑。国际版(workbuddy.ai)没有签到活动,签到只在国内版可用。
 
 ## 排错:提示"当前无可用凭据"
 

@@ -8,8 +8,8 @@
 |---|---|---|---|---|
 | [`qoder/`](qoder/README.md) | `qoder` | Qoder（国内 / 国际） | PKCE 设备码登录，或填 PAT | 模型动态发现；请求走 COSY 签名 |
 | [`cline/`](cline/README.md) | `cline` | Cline | WorkOS 设备码登录 | 模型公开接口，无需登录即可拉取 |
-| [`workbuddy/`](workbuddy/README.md) | `workbuddy` | 腾讯 CodeBuddy（国内） | CodeBuddy 网页扫码登录 | 模型动态发现；自动绕过内容审查黑名单 |
-| [`workbuddy-intl/`](workbuddy-intl/README.md) | `workbuddy-intl` | WorkBuddy 国际版 | WorkBuddy 网页扫码登录 | 同上，但上游额外强制首条消息为 system |
+| [`workbuddy/`](workbuddy/README.md) | `workbuddy` | 腾讯 CodeBuddy（国内） | CodeBuddy 网页扫码登录 | 模型动态发现；自动绕过内容审查黑名单；带「查额度（国内版）/ 每日签到」面板 |
+| [`workbuddy-intl/`](workbuddy-intl/README.md) | `workbuddy-intl` | WorkBuddy 国际版 | WorkBuddy 网页扫码登录 | 同上，但上游额外强制首条消息为 system；查额度（国际版）+ 活动制签到（用模型换活跃积分） |
 
 `workbuddy` 和 `workbuddy-intl` 是同一份代码的两个构建目标（只差上游域名 / UA / platform 参数），但**上游校验规则不同**，不能互相替代；差异见 [`workbuddy-intl/README.md`](workbuddy-intl/README.md) 的「上游校验」。
 
@@ -195,7 +195,10 @@ cli-proxy/
 ├── go.sum
 ├── internal/
 │   ├── channelgate/       两家上游共用的「渠道校验」绕过逻辑（11128）
-│   └── wire/              出站身份：会话三元组、归属头、设备对
+│   ├── wire/              出站身份：会话三元组、归属头、设备对
+│   ├── billing/           积分余额：读 metering 接口并按「本周期剩余量」归一
+│   ├── checkin/           每日签到：区分「已签到」与真失败
+│   └── panelui/           两个面板共用的样式与深浅色主题
 ├── qoder/
 │   ├── main.go            C ABI、RPC 分发
 │   ├── cosy.go            自定义 base64、RSA/AES、COSY 签名
@@ -217,7 +220,7 @@ cli-proxy/
     └── README.md
 ```
 
-`internal/` 下的两个包是 workbuddy / workbuddy-intl 共用的：`channelgate` 负责过「渠道校验」（`code 11128`），`wire` 负责让出站请求长得像官方客户端。两家的上游校验规则不同，但这两块是同一份实测结论，改一处两边一起生效。
+`internal/` 下的包是多个 provider 共用的：`channelgate` 负责过「渠道校验」（`code 11128`），`wire` 负责让出站请求长得像官方客户端，`billing` / `checkin` 是 workbuddy 两个构建目标的「查额度 / 签到」面板共用逻辑。两家的上游校验规则不同，但这两块是同一份实测结论，改一处两边一起生效。
 
 ## 测试
 

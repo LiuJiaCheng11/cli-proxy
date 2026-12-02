@@ -4,6 +4,52 @@
 
 跟同仓库的 [`workbuddy/`](../workbuddy)（国内版，`copilot.tencent.com`）是同一份代码的两个构建目标，**协议形状一致，但上游校验规则不同**——见下面「上游校验」。国际版不是国内版的换域名版，两者不能互相替代。
 
+## 查额度
+
+插件实现了 CPA 的 `ManagementAPI` 能力，管理面板的插件列表里会多出一个 **「查额度（国际版）」** 菜单入口，点开就是一个自包含页面：当前可用积分、套餐/奖励拆分、7 天内即将作废的积分、每个积分包的明细，以及**签到活动状态与领取按钮**。
+
+| 地址 | 说明 |
+|------|------|
+| `/v0/resource/plugins/workbuddy-intl/credits` | HTML 页面，面板菜单指向这里 |
+| `/v0/resource/plugins/workbuddy-intl/credits.json` | 同样的数据，JSON |
+| `POST /v0/management/workbuddy-intl/checkin` | 签到（需要管理 key），可带 `{"model":"…","auth_index":"…"}` |
+
+> 页面必须走 `/v0/resource/`（按插件隔离），不能走 `/v0/management/`：后者的路由没有插件前缀，和国内版的 `/credits.json` 是同一个地址，宿主会静默丢掉优先级低的那个。这一点最初踩过——国际版的 JSON 端点一直 404，直到把路由挪到 resource 命名空间才通。
+
+```bash
+curl -s http://localhost:8317/v0/resource/plugins/workbuddy-intl/credits.json | jq
+```
+
+口径与国内版一致：可用积分取**本周期的剩余量**（`CycleCapacityRemain`），而不是包总量——套餐类积分包（`CapacityType=4`）的总量恒为周期满额，按它加总会把已花掉的部分算成余额。套餐积分按周期刷新、不作废，只有奖励类积分到期才真正清零。
+
+## 签到（活动制）
+
+国际版的签到不是国内那种固定接口，而是**由活动开关控制**：
+
+```
+POST /v2/billing/meter/checkin-activity-status   → 读活动状态
+POST /v2/billing/meter/daily-checkin             → 领取（活动开启时）
+```
+
+`checkin-activity-status` 返回 `active` / `today_checked_in` / `daily_credit` / `streak_days` / `week_progress` 等字段。页面上会直接显示「活动进行中 / 活动未开启 · 每日 N 积分」。
+
+插件按下面的顺序处理（按钮文案也会跟着变：活动开着是「签到领取」，没开是「打一次模型试试」）：
+
+1. 今天已签 → 直接说「今天已经签过了」；
+2. `active=true` → 调 `daily-checkin` 领取；
+3. `active=false` → **上游不会发放任何积分**。此时按钮退化成用你在下拉框里选的模型发一句 `1+1=?`（消耗可忽略），然后重新读状态、能领就领，领不到就**如实说明活动未开启**，不会假装成功。
+
+> 这一点是实测出来的，不是猜的：2026-12-02 在四个账号上各跑了一次真实计费的模型调用（余额从 84.13 变成 84.11，说明确实被计费了），四个账号的 `active` 全部是 `false`，也都没有新增积分包。所以「打一次模型就自动到账 30 分」这个说法在当前活动期不成立——积分是活动发的，不是用量换的。等上游把活动开起来，第 2 步就会自动生效。
+
+### 那 30 分是哪来的
+
+看客户端的「积分明细 → 全部赠送包」就清楚了：清一色的 **「获取方式：官方活动发放」**，每个 30 分，到期时间各不相同（12/04、12/05、12/10、12/12、12/14、12/18、12/21、12/28、12/29、2027/01/01……），其中不少到期日还在未来。这说明是**活动一次性预发了一批**带不同到期时间的红包，既不是签到，也不是用量换的——所以才会觉得「莫名其妙就有了」。
+
+页面上的 **「积分来源」** 一行就是把这件事摊开：按上游的 `grantReason` 汇总，例如
+`套餐周期 100 · 官方活动发放 330`。看到这行就不用猜了。
+
+下拉框默认选 `deepseek-v4.1-flash`（免费额度内、能正常答 `1+1=2`）。注意这个网关的模型几乎都是 `onlyReasoning`，思考 token 会先于答案消耗，所以请求里给了 256 token 的预算——给 32 会拿到 `finish_reason=length` 且 `content` 为空。另外账号是 `personal_free_user` 时高端模型会回 `11158 model not allowed`，换便宜的 flash 即可。
+
 ## 工作原理
 
 在 CPA 里注册为 `workbuddy-intl` provider：负责 WorkBuddy 网页扫码登录、token 刷新，并把请求转发到 `www.workbuddy.ai/v2/chat/completions`。登录后凭据存为 `workbuddy-intl.json`。
