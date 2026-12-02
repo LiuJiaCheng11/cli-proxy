@@ -313,8 +313,8 @@ func clRegistration() registration {
 		Metadata: pluginapi.Metadata{
 			Name:             providerName,
 			Version:          "0.1.0",
-			Author:           "lovingfish",
-			GitHubRepository: "https://github.com/lovingfish/cline-proxy",
+			Author:           "LiuJiaCheng11 (integration of lovingfish/cline-proxy)",
+			GitHubRepository: "https://github.com/LiuJiaCheng11/cli-proxy",
 		},
 		Capabilities: registrationCapability{
 			ModelProvider:         true,

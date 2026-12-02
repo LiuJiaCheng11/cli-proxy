@@ -274,8 +274,8 @@ func qdRegistration() registration {
 		Metadata: pluginapi.Metadata{
 			Name:             providerName,
 			Version:          "0.1.0",
-			Author:           "lovingfish",
-			GitHubRepository: "https://github.com/lovingfish/qoder-proxy",
+			Author:           "LiuJiaCheng11 (integration of lovingfish/qoder-proxy)",
+			GitHubRepository: "https://github.com/LiuJiaCheng11/cli-proxy",
 		},
 		Capabilities: registrationCapability{
 			ModelProvider:         true,

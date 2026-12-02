@@ -30,7 +30,7 @@
 **前置**：运行中的 CLIProxyAPI v7.2.x（带 CGO / 插件支持）、Cline 账号、Go 1.26+ 与 gcc；编译架构需与 CPA 实例一致（amd64 / arm64）。
 
 ```bash
-git clone https://github.com/lovingfish/cline-proxy.git
+git clone https://github.com/LiuJiaCheng11/cli-proxy.git
 # 在本仓库根目录执行
 CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
   go build -buildmode=c-shared -o cline.so ./cline

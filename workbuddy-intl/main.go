@@ -376,8 +376,8 @@ func wbRegistration() registration {
 		Metadata: pluginapi.Metadata{
 			Name:             providerName,
 			Version:          "0.1.0",
-			Author:           "lovingfish (clean-room rebuild; original workbuddy by Sliverkiss)",
-			GitHubRepository: "https://github.com/lovingfish/workbuddy-cliproxy",
+			Author:           "LiuJiaCheng11 (clean-room rebuild of lovingfish/workbuddy-cliproxy; original workbuddy by Sliverkiss)",
+			GitHubRepository: "https://github.com/LiuJiaCheng11/cli-proxy",
 		},
 		Capabilities: registrationCapability{
 			ModelProvider:         true,
