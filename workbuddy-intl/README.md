@@ -126,6 +126,25 @@ auth_not_found: no auth available (providers=workbuddy-intl, model=deepseek-v4.1
 
 这是**账号档位限制**，不是插件问题：免费账号不支持该模型，插件层绕不过去。换目录里账号能用的模型即可（以 `GET /v1/models` 的实际返回为准）。别名（`primary-model` / `default-model` 等）由网关解析成具体模型，如果解析结果属于付费档，同样会报这个码。
 
+### token 过期（`unknown provider for model ...`）
+
+`accessToken` 只有 28 天有效期，过期后的症状比 `auth_not_found` 更迷惑：
+
+```
+unknown provider for model gpt-5.6-luna
+```
+
+同时「查额度」报 `upstream HTTP 401 ... APISIX`。这不是模型名写错，而是**这个 provider 一个模型都没注册**——模型目录来自 `/v3/config`，token 废了就拉不到，路由表里整个 provider 就消失了。
+
+CPA 自己的刷新调度救不了：它只为内置 provider 准备了提前量（`ProviderRefreshLead`），`workbuddy-intl` 不在表里，于是回答「永不刷新」；而且**一旦某个 auth 记录过 401，CPA 就不再为它排刷新**，等于锁死。
+
+插件因此做了两层：
+
+1. auth metadata 里发布 `refresh_interval_seconds=86400` 与 `expires_at`。CPA 的 `authPreferredInterval` 读这两个字段，按 24 小时周期主动刷新。
+2. 插件自己在剩余有效期不足 **10 分钟**时同步刷新一次，并用 `host.auth.save` 把新 token 回写 auth 文件。第 2 层是必需的，因为第 1 层在 CPA 判定 401 后会失效。
+
+`disabled: true` 本身不是根因——本目录四个国际版账号全是 `disabled: true`，但 token 有效（到 2027-10），照样能查余额、能出模型。真正致命的是 token 过期。
+
 ## 使用
 
 CPA 默认端口 `8317`，API key 见 `config.yaml` 的 `api-keys`。

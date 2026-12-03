@@ -3,6 +3,7 @@
 *.dylib
 *.dll
 *.h
+*.exe
 
 # 凭据 —— CPA 导出的文件名是 <provider>-<账号>.json，含 access/refresh token，切勿提交
 qoder-*.json

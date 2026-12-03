@@ -96,6 +96,36 @@ auth_not_found: no auth available (providers=workbuddy, model=deepseek-v4.1-flas
 
 一个账号被拉黑会连坐它下面的**所有**模型,症状看起来像"整个 provider 挂了"。
 
+## token 过期与自动刷新
+
+`accessToken` 只有 28 天有效期。过期后症状比 `auth_not_found` 更迷惑:
+
+```
+unknown provider for model deepseek-v4.1-flash
+```
+
+同时「查额度」页面报 `upstream HTTP 401 ... APISIX`。这不是模型名写错,是**这个 provider 一个模型都没注册**——模型目录来自 `/v3/config`,token 废了就拉不到,于是路由表里整个 provider 消失。
+
+CPA 自己的自动刷新救不了这种情况:它的刷新调度只为内置 provider 准备了提前量(`ProviderRefreshLead`),`workbuddy` 不在表里,于是它回答"永不刷新";而且**一旦某个 auth 记录过 401,CPA 就不再为它排刷新**,等于锁死。
+
+所以插件做了两层:
+
+1. 在 auth 的 metadata 里发布 `refresh_interval_seconds=86400` 和 `expires_at`。CPA 的 `authPreferredInterval` 会读这两个字段,于是按 24 小时周期主动刷新。
+2. 插件自己在**剩余有效期不足 10 分钟**时同步刷新一次,并通过 `host.auth.save` 把新 token 回写到 auth 文件。这层是必需的:第 1 层在 CPA 判定 401 之后会失效。
+
+两层都失败时的急救办法(不需要重启 CPA):
+
+```bash
+RT=$(python -c "import json;print(json.load(open(r'C:\Users\<你>\.cli-proxy-api\workbuddy-<名字>.json'))['auth']['refreshToken'])")
+curl -s -X POST https://copilot.tencent.com/v2/plugin/auth/token/refresh \
+  -H "X-Refresh-Token: $RT" -H "X-Auth-Refresh-Source: workbuddy" \
+  -H "Origin: https://www.codebuddy.cn" -H "User-Agent: CLI/2.63.2 CodeBuddy/2.63.2"
+```
+
+把返回的 `accessToken` / `refreshToken` 写回文件、`disabled` 改 `false`、`expiresAt` 设成 `now + expiresIn`,存盘即可,文件监听会立刻重载。
+
+`disabled: true` 本身**不是**根因——国际版四个账号全是 `disabled: true` 但 token 有效,照样能查余额能出模型。真正致命的是 token 过期。
+
 ## 使用
 
 CPA 默认端口 `8317`,API key 见 `config.yaml` 的 `api-keys`。

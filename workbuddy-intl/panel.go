@@ -200,6 +200,11 @@ func discoverAuths() ([]authRef, error) {
 			if errParse != nil {
 				continue
 			}
+			// The panel is often opened right after a long idle stretch, which
+			// is exactly when the access token has gone stale. Refreshing here
+			// keeps the page from reporting 401 for a credential one refresh
+			// would have fixed.
+			ensureFreshAuth(sa)
 			add(f.AuthIndex, firstNonEmpty(f.Label, f.Email, f.Account, f.Name), sa)
 		}
 	} else {

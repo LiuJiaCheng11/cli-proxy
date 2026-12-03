@@ -114,6 +114,18 @@ const (
 	// The host asks for models on every discovery pass; the catalog barely
 	// moves, so serve it from cache rather than per call.
 	modelCacheTTL = 10 * time.Minute
+
+	// The host's auto-refresh scheduler only refreshes providers it has a
+	// built-in lead time for; "workbuddy-intl" is not one of them, so without
+	// these it answers "never" and the access token rots until upstream 401s.
+	// authRefreshIntervalSeconds is published as auth metadata
+	// "refresh_interval_seconds" (the hook the scheduler does read), and
+	// authRefreshLead drives the plugin's own pre-expiry refresh — needed
+	// because the host stops scheduling refreshes for an auth that recorded a
+	// 401, which would otherwise deadlock the timer.
+	authRefreshIntervalSeconds = 24 * 60 * 60
+	authRefreshLead            = 10 * time.Minute
+	authRefreshMinGap          = 30 * time.Second
 )
 
 // loginCtx holds the cookie-affined HTTP client for one in-flight login flow.
@@ -798,6 +810,14 @@ func toAuthData(sa *storedAuth) pluginapi.AuthData {
 	storage, _ := json.Marshal(sa)
 	slug := authSlug(sa.Account.Nickname, sa.Account.UID)
 	metadata := map[string]any{"type": providerName}
+	// refresh_interval_seconds and expires_at are the only two fields the host's
+	// auto-refresh scheduler reads for a provider without a built-in lead time
+	// (see authRefreshIntervalSeconds). Omitting them is what lets the access
+	// token expire unnoticed until every model of this provider 401s.
+	metadata["refresh_interval_seconds"] = authRefreshIntervalSeconds
+	if sa.Auth.ExpiresAt > 0 {
+		metadata["expires_at"] = sa.Auth.ExpiresAt
+	}
 	// Metadata["email"] is CPA's account-identity channel: it feeds both the
 	// "email" column and AccountInfo()'s "account". The account list shows that;
 	// without it the list falls back to FileName and inherits the provider
@@ -908,15 +928,10 @@ func handlePollLogin(raw []byte) ([]byte, error) {
 	})
 }
 
-func handleRefreshAuth(raw []byte) ([]byte, error) {
-	var req pluginapi.AuthRefreshRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, err
-	}
-	sa, err := parseStored(req.StorageJSON)
-	if err != nil {
-		return nil, fmt.Errorf("refresh: %w", err)
-	}
+// refreshStoredAuth trades the stored refresh token for a fresh access token,
+// updating sa in place. Both the host's auth.refresh RPC and the plugin's own
+// pre-expiry refresh go through here so the two cannot drift apart.
+func refreshStoredAuth(sa *storedAuth) error {
 	headers := func(r *http.Request) {
 		commonHeaders(r)
 		r.Header.Set("X-Refresh-Token", sa.Auth.RefreshToken)
@@ -928,13 +943,13 @@ func handleRefreshAuth(raw []byte) ([]byte, error) {
 	data, status, err := doJSON(sharedHTTPClient(), http.MethodPost, endpointTokenRefresh, headers, nil)
 	if err != nil {
 		if status >= 400 {
-			return nil, fmt.Errorf("refresh rejected (HTTP %d)", status)
+			return fmt.Errorf("refresh rejected (HTTP %d)", status)
 		}
-		return nil, fmt.Errorf("refresh: %w", err)
+		return fmt.Errorf("refresh: %w", err)
 	}
 	var tok tokenData
 	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
-		return nil, fmt.Errorf("refresh_failed: no accessToken")
+		return fmt.Errorf("refresh_failed: no accessToken")
 	}
 	sa.Auth.AccessToken = tok.AccessToken
 	if tok.RefreshToken != "" {
@@ -943,8 +958,108 @@ func handleRefreshAuth(raw []byte) ([]byte, error) {
 	if tok.Domain != "" {
 		sa.Auth.Domain = tok.Domain
 	}
-	sa.Auth.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
-	return okEnvelope(pluginapi.AuthRefreshResponse{Auth: toAuthData(sa)})
+	// Only move the expiry when upstream actually reported a lifetime; a zero
+	// here would otherwise stamp the fresh token as already dead.
+	if tok.ExpiresIn > 0 {
+		sa.Auth.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	}
+	return nil
+}
+
+// nextRefreshAfter is the earliest moment the host should refresh this auth.
+func nextRefreshAfter(sa *storedAuth) time.Time {
+	if sa == nil || sa.Auth.ExpiresAt <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sa.Auth.ExpiresAt, 0).Add(-authRefreshLead)
+}
+
+// authRefreshLast records when the plugin itself last tried a refresh, per
+// account, so a burst of concurrent requests collapses into one attempt.
+var (
+	authRefreshMu   sync.Mutex
+	authRefreshLast = map[string]time.Time{}
+)
+
+// ensureFreshAuth refreshes sa's access token when it is at or near expiry.
+//
+// It never fails the caller on purpose: a token that is merely close to expiry
+// should still be used, and one already expired produces a clearer upstream error
+// than anything invented here. The point is to stop the token rotting in place,
+// which is how this provider once lost its whole model catalog — the host has no
+// refresh lead time for "workbuddy-intl", and after one 401 it stops scheduling
+// refreshes for that auth altogether.
+func ensureFreshAuth(sa *storedAuth) {
+	if sa == nil || sa.Auth.RefreshToken == "" || sa.Auth.ExpiresAt <= 0 {
+		return
+	}
+	if time.Now().Add(authRefreshLead).Before(time.Unix(sa.Auth.ExpiresAt, 0)) {
+		return
+	}
+
+	key := firstNonEmpty(sa.Account.UID, sa.Account.Nickname, sa.Auth.AccessToken)
+	authRefreshMu.Lock()
+	if last, ok := authRefreshLast[key]; ok && time.Since(last) < authRefreshMinGap {
+		authRefreshMu.Unlock()
+		return
+	}
+	authRefreshLast[key] = time.Now()
+	authRefreshMu.Unlock()
+
+	if err := refreshStoredAuth(sa); err != nil {
+		logToHost("workbuddy-intl: 临期自动刷新失败，继续用旧 token: " + err.Error())
+		return
+	}
+	logToHost("workbuddy-intl: access token 临期，已自动刷新")
+	persistAuth(sa)
+}
+
+// persistAuth pushes the refreshed credential back through host.auth.save so the
+// host's copy and the auth file stop carrying the stale token. Failure is not
+// fatal: the in-memory token already serves this request.
+func persistAuth(sa *storedAuth) {
+	storage, err := json.Marshal(sa)
+	if err != nil {
+		return
+	}
+	payload, err := json.Marshal(pluginapi.HostAuthSaveRequest{
+		Name: toAuthData(sa).FileName,
+		JSON: storage,
+	})
+	if err != nil {
+		return
+	}
+	if _, err := hostCall(pluginabi.MethodHostAuthSave, payload); err != nil {
+		logToHost("workbuddy-intl: 回写 auth 文件失败: " + err.Error())
+	}
+}
+
+// logToHost writes one line to the host log; failures are swallowed because
+// logging must never be the reason a request breaks.
+func logToHost(message string) {
+	payload, err := json.Marshal(map[string]any{"level": "info", "message": message})
+	if err != nil {
+		return
+	}
+	_, _ = hostCall(pluginabi.MethodHostLog, payload)
+}
+
+func handleRefreshAuth(raw []byte) ([]byte, error) {
+	var req pluginapi.AuthRefreshRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	sa, err := parseStored(req.StorageJSON)
+	if err != nil {
+		return nil, fmt.Errorf("refresh: %w", err)
+	}
+	if err := refreshStoredAuth(sa); err != nil {
+		return nil, err
+	}
+	return okEnvelope(pluginapi.AuthRefreshResponse{
+		Auth:             toAuthData(sa),
+		NextRefreshAfter: nextRefreshAfter(sa),
+	})
 }
 
 // -----------------------------------------------------------------------------
@@ -1085,6 +1200,7 @@ func handleExecExecute(raw []byte) ([]byte, error) {
 	}
 	// CodeBuddy rejects non-stream requests (code 11101), so always stream
 	// upstream and fold the chunks into a single chat.completion object.
+	ensureFreshAuth(sa)
 	body := prepareBody(req.Payload, req.OriginalRequest)
 	result, err := openChatStream(body, sa)
 	if err != nil {
@@ -1118,6 +1234,7 @@ func handleExecStream(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	ensureFreshAuth(sa)
 	body := prepareBody(req.Payload, req.OriginalRequest)
 
 	headers := streamHeaders()
